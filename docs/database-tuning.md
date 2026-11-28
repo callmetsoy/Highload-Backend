@@ -66,8 +66,8 @@ the server pool independently of client concurrency. The application also suppor
 For the stated 5,000-read/100-write RPS workload, reads should be routed from the
 pool to the replica while writes remain on the primary. PgBouncer provides bounded
 database concurrency under 50:1 read bursts. PostgreSQL and application capacity
-must be load-tested at the target RPS: the local 5,000-row benchmark is a
-latency regression check, not proof of 5,000-RPS capacity.
+must be load-tested at the target RPS: the local query-latency benchmark is a
+regression check, not proof of 5,000-RPS capacity.
 
 ## Before/after
 
@@ -139,6 +139,6 @@ from 3.267 ms to 0.024 ms, a 136x improvement for this window.
 make db-up
 make db-seed
 DATABASE_URL=postgres://app:app@localhost:5432/urls \
-  go run ./db/cmd/latency 5000
+  go run ./db/cmd/latency 2000
 make db-bench
 ```
