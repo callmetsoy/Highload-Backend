@@ -1,4 +1,4 @@
-.PHONY: proto run-rest run-grpc test bench
+.PHONY: proto run-rest run-grpc test bench db-up db-seed db-bench db-down
 
 # Генерация gRPC кода
 proto:
@@ -22,3 +22,16 @@ test:
 # Бенчмарки (нужно сначала запустить gRPC сервер)
 bench:
 	go test -v -bench=. -benchmem ./benchmark/
+
+# PostgreSQL tuning stack
+db-up:
+	docker compose up -d
+
+db-seed:
+	PGPASSWORD=app psql -h localhost -p 5432 -U app -d urls -f db/seed.sql
+
+db-bench:
+	db/run-benchmark.sh
+
+db-down:
+	docker compose down -v

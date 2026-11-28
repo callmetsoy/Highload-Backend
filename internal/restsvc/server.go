@@ -45,7 +45,10 @@ func (s *Server) CreateURL(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(createResp(res))
+	json.NewEncoder(w).Encode(createResp{
+		ShortURL:  res.ShortURL,
+		ShortCode: res.ShortCode,
+	})
 }
 
 func (s *Server) Router() http.Handler {
