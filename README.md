@@ -14,13 +14,17 @@
 
 ```mermaid
 graph TD
-    Client[Client / Benchmark] -->|HTTP POST| RestServer[REST Server :8080]
+    Client[Client / Benchmark] -->|REST create / redirect| RestServer[REST API :8080]
     Client -->|gRPC| GrpcServer[gRPC Server :9090]
 
     RestServer -->|JSON| Domain[Domain Logic]
     GrpcServer -->|Protobuf| Domain
 
-    Domain -->|Idempotency Check| Store[(In-Memory / PostgreSQL Store)]
+    RestServer -->|cache-aside| Redis[(Redis)]
+    RestServer -->|async click events| Kafka[(Kafka / Redpanda)]
+    Kafka --> ClickWorker[Click stats worker]
+    ClickWorker -->|idempotent aggregate| Store[(PostgreSQL)]
+    Domain -->|URLs / idempotency| Store
 
     style Client fill:#f9f,stroke:#333,stroke-width:2px
     style RestServer fill:#bbf,stroke:#333,stroke-width:1px
@@ -28,6 +32,34 @@ graph TD
     style Domain fill:#bfb,stroke:#333,stroke-width:1px
     style Store fill:#fbb,stroke:#333,stroke-width:1px
 ```
+
+## SIS Reports
+
+- [SIS #1 — System Design](docs/reports/sis1-report.md)
+- [SIS #2 — Protocol Implementation](docs/reports/sis2-report.md)
+- [SIS #3 — Database Tuning](docs/reports/sis3-report.md)
+- [SIS #4 — Scale-Out and Resilience](docs/reports/sis4-report.md)
+
+### SIS #2 — protocol benchmarks
+
+`make bench` runs REST and gRPC create-request latency benchmarks plus JSON and
+Protobuf serialization benchmarks. Start both servers first with `make run-rest`
+and `make run-grpc`; the latency numbers measure the local create path, not
+database-backed redirect latency. gRPC retries up to three times while the REST
+client currently relies on its HTTP timeout, so compare those measurements with
+that difference in mind. The payload benchmark reports encoded payload bytes
+per operation.
+
+Latest local in-memory run on Apple M1 Pro:
+
+| Transport | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| REST/JSON | 66 µs | 107 µs | 163 µs |
+| gRPC/Protobuf | 77 µs | 126 µs | 199 µs |
+
+Encoded request payloads were 114 bytes for JSON and 82 bytes for Protobuf.
+These are local create-path measurements, not database-backed or production
+capacity results.
 
 ## SIS #3 — Database tuning
 
@@ -37,6 +69,9 @@ connection pooling, затем сравнить задержки до и пос�
 
 Подробное описание схемы, планов и объяснение каждого улучшения:
 [docs/database-tuning.md](docs/database-tuning.md).
+
+Конспект для устной защиты с готовым рассказом и ответами на вопросы:
+[docs/sis3-defense-notes.md](docs/sis3-defense-notes.md).
 
 ### Нагрузка и данные
 
@@ -56,8 +91,9 @@ Seed загружает 100,000 URL-строк. Это тестовый разм
 - `urls` разбита на range-партиции по `created_at`; созданы партиции 2026,
   2027 и default.
 - Есть первичный ключ `(id, created_at)`, составной unique-индекс
-  `(short_code, created_at)`, индексы для `created_at` и URL digest, а также
-  первичный ключ `idempotency_keys(idempotency_key)`.
+  `(short_code, created_at)`, глобальный реестр `short_code_registry`,
+  индексы для `created_at` и URL digest, а также первичный ключ
+  `idempotency_keys(idempotency_key)`.
 - Docker Compose поднимает PostgreSQL primary, streaming replica и PgBouncer.
   PgBouncer работает в transaction mode: до 1,000 клиентских соединений,
   пул по умолчанию 50 серверных соединений и ещё до 10 резервных.
@@ -102,17 +138,31 @@ make db-bench
   тест на 100 млн записей. Результаты зависят от оборудования и состояния БД.
 - PgBouncer не показал выигрыша в latency при низкой конкуренции; эффект
   пула нужно измерять при высокой параллельности.
-- Уникальность `(short_code, created_at)` в partitioned table не гарантирует
-  уникальность `short_code` между разными партициями. Для строгого инварианта
-  нужен глобальный реестр коротких кодов.
-- SQL в `db/run-benchmark.sh` и `db/benchmark.sql` использует даты/коды,
-  которых нет в seed: seed создаёт даты в январе–феврале 2026 и коды с
-  восьмизначным числом, тогда как запросы используют ноябрьские даты и
-  другие коды. Перед защитой нужно выровнять тестовые данные и запросы, затем
-  повторно снять `EXPLAIN ANALYZE`; текущие планы могут не отражать поиск
-  реально существующих строк.
+- Миграция SIS #4 создаёт глобальный реестр кодов; она останавливается, если
+  находит одинаковый `short_code` в нескольких партициях.
+- EXPLAIN-запросы теперь используют реальные значения из seed. Ранее
+  опубликованные цифры плана получены на старых запросах и требуют повторного
+  измерения перед защитой.
 - Локальная streaming replica не означает автоматический failover.
 - `db/cmd/latency` измеряет lookup через `idempotency_keys` и `urls`, а
   `make db-bench` отдельно исследует временные запросы. Не следует представлять
   эти результаты как end-to-end benchmark HTTP-редиректа.
+
+## SIS #4 — Scale-out and resilience
+
+REST redirects use Redis cache-aside and asynchronously enqueue click events to
+Kafka/Redpanda. A separate worker deduplicates events in PostgreSQL and updates
+per-link statistics. If Redis or Kafka is unavailable, redirect requests remain
+available; cache misses fall back to PostgreSQL, while event loss is counted at
+`GET /metrics`.
+
+The local stack includes Redis and Redpanda. Apply `db/upgrade-sis4.sql` to an
+existing database with `make db-upgrade`. The API, click worker, and disposable
+PostgreSQL/Redis/Redpanda dependencies were deployed to Minikube; under
+3,000-RPS host traffic, the CPU HPA scaled from 2 to 8 API replicas. The
+port-forward-based k6 run is not a cluster-wide capacity test, and the
+best-effort click queue dropped events under concentrated load. See
+[docs/reports/sis4-report.md](docs/reports/sis4-report.md) for measured results
+and [docs/scale-out.md](docs/scale-out.md) for repeatable deployment steps and
+limitations.
 

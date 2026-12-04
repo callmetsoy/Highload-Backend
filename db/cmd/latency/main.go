@@ -43,7 +43,8 @@ func main() {
 		err := pool.QueryRow(ctx, `
 			SELECT u.short_code, u.long_url
 			FROM idempotency_keys i
-			JOIN urls u ON u.short_code = i.short_code
+			JOIN short_code_registry r ON r.short_code = i.short_code
+			JOIN urls u ON u.short_code = r.short_code AND u.created_at = r.created_at
 			WHERE i.idempotency_key = $1
 			LIMIT 1`, key,
 		).Scan(&code, &longURL)

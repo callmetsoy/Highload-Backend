@@ -18,18 +18,32 @@ func BenchmarkPayloadSize(b *testing.B) {
 		LongUrl:        "https://example.com/very/long/path?param=1",
 		IdempotencyKey: "6f1c1234-5678-90ab-cdef-1234567890ab",
 	}
+	jsonPayload, err := json.Marshal(restReq)
+	if err != nil {
+		b.Fatal(err)
+	}
+	protoPayload, err := proto.Marshal(protoReq)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	b.Run("JSON", func(b *testing.B) {
 		b.ReportAllocs()
+		b.ReportMetric(float64(len(jsonPayload)), "payload_bytes/op")
 		for i := 0; i < b.N; i++ {
-			_, _ = json.Marshal(restReq)
+			if _, err := json.Marshal(restReq); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 
 	b.Run("Protobuf", func(b *testing.B) {
 		b.ReportAllocs()
+		b.ReportMetric(float64(len(protoPayload)), "payload_bytes/op")
 		for i := 0; i < b.N; i++ {
-			_, _ = proto.Marshal(protoReq)
+			if _, err := proto.Marshal(protoReq); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

@@ -2,10 +2,12 @@
 
 ## 1. Scope and status
 
-This document describes the target design for the requirements below. It is a
-design proposal, not a claim that every component is already implemented in the
-repository. The current prototype exposes URL creation over REST and gRPC; the
-REST server currently has no redirect or statistics route.
+This document describes the target design for the requirements below and
+distinguishes implemented prototype behavior from production targets. The
+repository implements REST URL creation, redirects, expiration checks,
+statistics, Redis cache-aside and asynchronous Kafka click processing. The
+Kubernetes manifests configure the API and worker, while PostgreSQL, Redis and
+Kafka remain separately provisioned dependencies.
 
 The public API uses REST over HTTP. Browsers can follow an ordinary HTTP
 redirect (`302` with a `Location` header) without a gRPC-aware client. gRPC is
@@ -78,9 +80,8 @@ flowchart LR
 2. **Redirect:** look up `url:{code}` in Redis → on miss, query PostgreSQL and
    populate Redis → reject an expired link → emit a click event without
    synchronously updating the URL row → return `302` with `Location`.
-3. **Statistics:** query the aggregate count, optionally through a short-lived
-   stats cache. Kafka consumers update aggregates in batches and deduplicate
-   events by event ID.
+3. **Statistics:** query the PostgreSQL aggregate count. Kafka consumers
+   update aggregates transactionally and deduplicate events by event ID.
 
 Redis is a cache, not the source of truth. If Redis is unavailable, redirect
 requests fall back to PostgreSQL. A cache miss after creation must be resolved
@@ -170,6 +171,8 @@ Idempotency-Key: 8b19c8b3-...
 `custom_alias` and `expires_at` are optional. A repeated idempotency key with
 the same request returns the original result. Reusing the key with a different
 request returns `409 Conflict`.
+Custom aliases are limited to 1–64 ASCII letters, digits, underscores or
+hyphens so each code maps to one safe path segment.
 
 Success (`201 Created`):
 
@@ -214,15 +217,14 @@ consistency of the aggregate visible to clients.
   Partition by `created_at` for retention and time-range maintenance. Use a
   composite primary key `(id, created_at)` where required by PostgreSQL
   partitioning.
-- **`short_code_registry`**: `short_code PRIMARY KEY`, `url_id`,
-  `created_at`. Insert in the same transaction as `urls`. This global registry
-  guarantees uniqueness across partitions and supports resolving a code to
-  the partition key.
+- **`short_code_registry`**: `short_code PRIMARY KEY`, `created_at`. Insert in
+  the same transaction as `urls`. This global registry guarantees uniqueness
+  across partitions and supports resolving a code to the partition key.
 - **`idempotency_keys`**: `idempotency_key PRIMARY KEY`, request fingerprint,
   `short_code`, created/expiry timestamps. Persist atomically with link
   creation; expire old keys according to the retry window.
 - **`url_stats`**: `short_code PRIMARY KEY`, aggregate click count and
-  `updated_at`. Updated in batches by idempotent consumers.
+  `updated_at`. Updated by idempotent consumers.
 
 Indexes:
 
@@ -305,10 +307,16 @@ provide production-grade automatic failover or prove this SLO.
 
 ## 12. Current repository coverage
 
-The current REST server implements URL creation only. The PostgreSQL schema
-contains expiry and click-count fields, and the store has a short-code lookup,
-but the redirect HTTP route, expiry enforcement, click-event pipeline and
-statistics endpoint are not implemented. The current database benchmark is a
-local tuning/regression benchmark, not proof of the 5,000 RPS target. Treat the
-architecture above as the SIS #1 design; implementation and load-test evidence
-belong to subsequent work.
+The REST server now implements URL creation, redirects, expiration checks,
+statistics, Redis cache-aside, and bounded asynchronous Kafka publication. A
+separate worker deduplicates click events and updates aggregates in PostgreSQL.
+The click queue is in-memory and bounded, so events may be lost when it fills or
+Kafka remains unavailable; this favors redirect availability over lossless
+accounting. Redis errors fall back to PostgreSQL, and a just-created URL falls
+back to the primary if the read replica has not caught up.
+
+The Kubernetes manifests include the API, click worker, and CPU/memory HPA, but
+expect PostgreSQL, Redis and Kafka to be provisioned separately. Compose is a
+local development stack, not production HA. The database and k6 benchmarks
+remain local validation tools; they do not prove the 5,000 RPS, 100-million-row
+or 99.99% availability targets.
